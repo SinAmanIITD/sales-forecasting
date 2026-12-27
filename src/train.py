@@ -1,11 +1,13 @@
 """
 Training script for Rossmann demand forecasting.
-Trains RNN, LSTM, and GRU models, saves weights + metrics.
+
+Data is split by date: everything up to the validation window trains the model,
+the validation window picks the best epoch and architecture, and the final
+TEST_DAYS are scored once and never used for any choice.
 
 Usage:
-    python src/train.py                      # train all models
-    python src/train.py --arch GRU           # train only GRU
-    python src/train.py --arch GRU --epochs 30 --stores 50
+    python src/train.py                  # train all models
+    python src/train.py --arch GRU       # train only GRU
 """
 
 from __future__ import annotations
@@ -17,241 +19,221 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
 
-# ── allow running as a script from any location ──────────────────────────────
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_pipeline import (
-    MODELS_DIR,
-    get_processed_df,
-    build_multi_store_dataset,
-    save_scalers,
+    HISTORY_COLS, KNOWN_COLS, MODELS_DIR, SEQ_LEN, TEST_DAYS,
+    build_dataset, fit_store_stats, get_processed_df, save_stats, split_dates, to_sales,
 )
+from inference import default_device, forecast
 from models import build_model, mape_np
 
-# ---------------------------------------------------------------------------
-# Hyperparameters
-# ---------------------------------------------------------------------------
+# batch_size: windows per weight update.  lr: step size.
+# weight_decay: mild penalty on large weights.
+# patience: stop after this many epochs without a better validation MAPE.
 DEFAULT_CONFIG = {
     "hidden_size": 128,
     "num_layers": 2,
     "dropout": 0.2,
-    "epochs": 20,
-    "batch_size": 512,
-    "lr": 1e-3,
-    "weight_decay": 1e-5,
-    "patience": 5,          # early-stopping patience
-    "val_ratio": 0.15,
-    "num_stores": 1115,     # 1,115 stores covers the full Rossmann store network
-    "seq_len": 30,
+    "epochs": 30,
+    "batch_size": 1024,
+    "lr": 2e-3,
+    "weight_decay": 1e-4,
+    "patience": 6,
+    "seed": 42,
 }
 
 
-# ---------------------------------------------------------------------------
-# Training loop
-# ---------------------------------------------------------------------------
-
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    criterion: nn.Module,
-    device: torch.device,
-) -> float:
-    model.train()
-    total_loss = 0.0
-    for X_batch, y_batch in loader:
-        X_batch, y_batch = X_batch.to(device), y_batch.to(device)
-        optimizer.zero_grad()
-        pred = model(X_batch)
-        loss = criterion(pred, y_batch)
-        loss.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
-        total_loss += loss.item() * len(y_batch)
-    return total_loss / len(loader.dataset)
-
-
-@torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    criterion: nn.Module,
-    device: torch.device,
-    scaler_y_sample,
-) -> tuple[float, float]:
-    """Return (val_loss, val_MAPE_on_original_scale)."""
+# ONE-STEP prediction: every window is built from actual past sales.
+# history[b[:, None] + offsets] picks rows b-30 ... b-1 for every b at once,
+# giving shape (batch, 30, 7). Row b itself (the answer) is never included.
+def predict(model, tensors, idx, offsets, batch_size=4096) -> np.ndarray:
+    """One-step predictions (normalised log space) using actual history."""
+    history, known, expected = tensors["history"], tensors["known"], tensors["expected"]
     model.eval()
-    total_loss = 0.0
-    all_pred, all_true = [], []
-    for X_batch, y_batch in loader:
-        X_batch, y_batch = X_batch.to(device), y_batch.to(device)
-        pred = model(X_batch)
-        total_loss += criterion(pred, y_batch).item() * len(y_batch)
-        all_pred.append(pred.cpu().numpy())
-        all_true.append(y_batch.cpu().numpy())
-
-    all_pred = np.concatenate(all_pred).reshape(-1, 1)
-    all_true = np.concatenate(all_true).reshape(-1, 1)
-
-    # Inverse-transform using a sample scaler (all stores were fit similarly)
-    pred_inv = scaler_y_sample.inverse_transform(all_pred).ravel()
-    true_inv = scaler_y_sample.inverse_transform(all_true).ravel()
-    mape = mape_np(true_inv, pred_inv)
-
-    return total_loss / len(loader.dataset), mape
+    out = []
+    with torch.no_grad():
+        for b in idx.split(batch_size):
+            out.append((expected[b] + model(history[b[:, None] + offsets], known[b])).cpu())
+    return torch.cat(out).numpy()
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+def train_model(arch: str, data: dict, stats: dict, config: dict, device) -> tuple[dict, nn.Module]:
+    print(f"\n{'=' * 60}\n  Training {arch}\n{'=' * 60}")
+    # Same seed for all three, so runs are repeatable. One seed is not enough to
+    # rank models that score within a fraction of a percent of each other.
+    torch.manual_seed(config["seed"])
 
-def train_model(
-    arch: str,
-    dataset: dict,
-    config: dict,
-    device: torch.device,
-    save_dir: Path,
-) -> dict:
-    print(f"\n{'='*60}")
-    print(f"  Training {arch}")
-    print(f"{'='*60}")
+    tensors = {k: torch.tensor(data[k], device=device) for k in ["history", "known", "y", "expected"]}
+    train_idx = torch.tensor(data["train_idx"], device=device)
+    val_idx = torch.tensor(data["val_idx"], device=device)
+    offsets = torch.arange(-SEQ_LEN, 0, device=device)
 
-    X_train, y_train = dataset["X_train"], dataset["y_train"]
-    X_val, y_val = dataset["X_val"], dataset["y_val"]
-    n_features = dataset["n_features"]
-
-    train_ds = TensorDataset(X_train, y_train)
-    val_ds = TensorDataset(X_val, y_val)
-    train_loader = DataLoader(train_ds, batch_size=config["batch_size"], shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_ds, batch_size=config["batch_size"] * 2, shuffle=False, num_workers=0)
+    val_stores = data["df"]["Store"].to_numpy()[data["val_idx"]]
+    val_true = data["df"]["Sales"].to_numpy()[data["val_idx"]]
 
     model = build_model(
-        arch,
-        input_size=n_features,
-        hidden_size=config["hidden_size"],
-        num_layers=config["num_layers"],
+        arch, len(HISTORY_COLS), len(KNOWN_COLS),
+        hidden_size=config["hidden_size"], num_layers=config["num_layers"],
         dropout=config["dropout"],
     ).to(device)
+    # AdamW: adaptive step sizes with weight decay. The scheduler halves lr when
+    # validation MAPE stops improving.
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"], weight_decay=config["weight_decay"])
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=2)
+    # Absolute error on log sales is close to percentage error, which MAPE measures
+    # Huber: squared error for small misses, absolute error beyond delta, so a few
+    # odd days cannot dominate training.
+    criterion = nn.HuberLoss(delta=0.5)
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=config["lr"], weight_decay=config["weight_decay"]
-    )
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=3
-    )
-    criterion = nn.HuberLoss()  # robust to outliers vs MSE
-
-    # Sample scaler for inverse-transform during eval
-    sample_scalers = dataset["scalers"]
-    first_sid = next(iter(sample_scalers))
-    sample_scaler_y = sample_scalers[first_sid]["scaler_y"]
-
-    best_val_mape = float("inf")
-    best_state = None
-    history: list[dict] = []
-    patience_count = 0
+    best_mape, best_state, stale, history = float("inf"), None, 0, []
     t0 = time.time()
-
     for epoch in range(1, config["epochs"] + 1):
-        train_loss = train_one_epoch(model, train_loader, optimizer, criterion, device)
-        val_loss, val_mape = evaluate(model, val_loader, criterion, device, sample_scaler_y)
-        scheduler.step(val_loss)
+        model.train()
+        total = 0.0
+        order = train_idx[torch.randperm(len(train_idx), device=device)]
+        # One mini-batch: predict, measure the error against (actual - baseline),
+        # backpropagate, clip the gradient so one bad batch cannot blow up, update.
+        for b in order.split(config["batch_size"]):
+            optimizer.zero_grad()
+            pred = model(tensors["history"][b[:, None] + offsets], tensors["known"][b])
+            loss = criterion(pred, tensors["y"][b] - tensors["expected"][b])
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            total += loss.item() * len(b)
 
-        lr_now = optimizer.param_groups[0]["lr"]
-        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss, "val_mape": val_mape})
-        print(f"  Epoch {epoch:>3}/{config['epochs']} | train_loss={train_loss:.5f} | val_loss={val_loss:.5f} | MAPE={val_mape:.2f}% | lr={lr_now:.6f}")
+        # Validation picks the best epoch (early stopping) and later the best model.
+        val_pred = predict(model, tensors, val_idx, offsets)
+        val_loss = criterion(torch.tensor(val_pred), tensors["y"][val_idx].cpu()).item()
+        val_mape = mape_np(val_true, to_sales(val_pred, val_stores, stats))
+        scheduler.step(val_mape)
+        history.append({"epoch": epoch, "train_loss": total / len(train_idx),
+                        "val_loss": val_loss, "val_mape": val_mape})
+        print(f"  Epoch {epoch:>3} | train_loss={total / len(train_idx):.5f} "
+              f"| val_loss={val_loss:.5f} | val MAPE={val_mape:.2f}%", flush=True)
 
-        if val_mape < best_val_mape:
-            best_val_mape = val_mape
+        if val_mape < best_mape:
+            best_mape, stale = val_mape, 0
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-            patience_count = 0
         else:
-            patience_count += 1
-            if patience_count >= config["patience"]:
+            stale += 1
+            if stale >= config["patience"]:
                 print(f"  Early stop at epoch {epoch}.")
                 break
 
-    elapsed = time.time() - t0
-    print(f"\n  Best {arch} val MAPE = {best_val_mape:.2f}%  ({elapsed:.1f}s)")
-
-    # Save best weights
-    save_dir.mkdir(parents=True, exist_ok=True)
     model.load_state_dict(best_state)
-    torch.save(model.state_dict(), save_dir / f"{arch.lower()}_best.pt")
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    torch.save(best_state, MODELS_DIR / f"{arch.lower()}_best.pt")
+    result = {"arch": arch, "best_val_mape": best_mape, "history": history,
+              "train_seconds": round(time.time() - t0)}
+    return result, model.eval()
 
-    return {"arch": arch, "best_val_mape": best_val_mape, "history": history}
+
+# Three honest questions on unseen data:
+#   next day : history is all real sales
+#   7 days   : forecast a week, then move on to the next week
+#   42 days  : forecast the whole test window from one starting point
+def test_scores(model, data: dict, stats: dict, device) -> dict:
+    """Scores the untouched test window one day, one week and six weeks ahead."""
+    df = data["df"]
+    idx = data["test_idx"]
+    tensors = {k: torch.tensor(data[k], device=device) for k in ["history", "known", "expected"]}
+    offsets = torch.arange(-SEQ_LEN, 0, device=device)
+    pred = predict(model, tensors, torch.tensor(idx, device=device), offsets)
+    scores = {"test_mape_next_day": mape_np(
+        df["Sales"].to_numpy()[idx], to_sales(pred, df["Store"].to_numpy()[idx], stats))}
+
+    _, val_end = split_dates(df)
+    for name, block in [("test_mape_7_day", 7), ("test_mape_42_day", TEST_DAYS)]:
+        true, preds = [], []
+        for start in range(0, TEST_DAYS, block):
+            first = val_end + pd.Timedelta(days=start + 1)
+            window = df[(df["Date"] >= first) & (df["Date"] < first + pd.Timedelta(days=block))]
+            out = forecast(model, df[df["Date"] < first], window.drop(columns="Sales"), stats)
+            merged = out.merge(window[["Store", "Date", "Sales"]], on=["Store", "Date"])
+            true.extend(merged["Sales"])
+            preds.extend(merged["Forecast"])
+        scores[name] = mape_np(true, preds)
+    return scores
+
+
+# A model is only worth using if it beats this. Always quote the two together.
+def baseline_scores(df: pd.DataFrame) -> dict:
+    """
+    Median sales by store, weekday and promo on the test window. Reported twice:
+    fitted on the training period (what the models see) and on all data before
+    the test window. The lower of the two is the number to beat.
+    """
+    train_end, val_end = split_dates(df)
+    test = df[df["Date"] > val_end]
+    keys = ["Store", "DayOfWeek", "Promo"]
+    out = {}
+    for name, end in [("train_period", train_end), ("all_pre_test", val_end)]:
+        fit = df[df["Date"] <= end]
+        table = fit.groupby(keys)["Sales"].median().rename("pred")
+        pred = test.join(table, on=keys)["pred"]
+        pred = pred.fillna(test["Store"].map(fit.groupby("Store")["Sales"].median()))
+        out[name] = mape_np(test["Sales"], pred)
+    return out
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train RNN/LSTM/GRU for Rossmann forecasting")
     parser.add_argument("--arch", default="all", choices=["RNN", "LSTM", "GRU", "all"])
     parser.add_argument("--epochs", type=int, default=DEFAULT_CONFIG["epochs"])
-    parser.add_argument("--stores", type=int, default=DEFAULT_CONFIG["num_stores"])
     parser.add_argument("--batch_size", type=int, default=DEFAULT_CONFIG["batch_size"])
     parser.add_argument("--lr", type=float, default=DEFAULT_CONFIG["lr"])
     parser.add_argument("--hidden", type=int, default=DEFAULT_CONFIG["hidden_size"])
     args = parser.parse_args()
 
-    config = DEFAULT_CONFIG.copy()
-    config["epochs"] = args.epochs
-    config["num_stores"] = args.stores
-    config["batch_size"] = args.batch_size
-    config["lr"] = args.lr
-    config["hidden_size"] = args.hidden
+    config = DEFAULT_CONFIG | {"epochs": args.epochs, "batch_size": args.batch_size,
+                               "lr": args.lr, "hidden_size": args.hidden}
+    device = default_device()
+    print(f"Device: {device}\nLoading and processing data …")
 
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    print(f"Device: {device}")
-
-    print("\nLoading and processing data …")
     df = get_processed_df()
+    train_end, val_end = split_dates(df)
+    stats = fit_store_stats(df, train_end)
+    save_stats(stats)
+    data = build_dataset(df, stats)
+    print(f"  train={len(data['train_idx']):,}  val={len(data['val_idx']):,}  test={len(data['test_idx']):,}")
 
-    # Select stores
-    all_stores = sorted(df["Store"].unique())
-    if config["num_stores"] and config["num_stores"] < len(all_stores):
-        # Pick stores with most data points for training stability
-        store_counts = df.groupby("Store").size().sort_values(ascending=False)
-        store_ids = store_counts.index[: config["num_stores"]].tolist()
-    else:
-        store_ids = all_stores
+    # Keep earlier results for architectures not retrained now, if settings match
+    path = MODELS_DIR / "training_summary.json"
+    results = {}
+    if args.arch != "all" and path.exists():
+        old = json.loads(path.read_text())
+        if old.get("config") == config:
+            results = {r["arch"]: r for r in old["results"]}
 
-    print(f"Using {len(store_ids)} stores for training …")
-    dataset = build_multi_store_dataset(
-        df, store_ids, val_ratio=config["val_ratio"], seq_len=config["seq_len"]
-    )
-    print(f"  X_train: {dataset['X_train'].shape}, X_val: {dataset['X_val'].shape}")
-    print(f"  Features: {dataset['n_features']}")
+    for arch in ["RNN", "LSTM", "GRU"] if args.arch == "all" else [args.arch]:
+        result, model = train_model(arch, data, stats, config, device)
+        result |= test_scores(model, data, stats, device)
+        results[arch] = result
 
-    save_scalers(dataset["scalers"])
-
-    archs = ["RNN", "LSTM", "GRU"] if args.arch == "all" else [args.arch]
-    all_results = []
-    for arch in archs:
-        result = train_model(arch, dataset, config, device, MODELS_DIR)
-        all_results.append(result)
-
-    # Save summary
     summary = {
         "config": config,
-        "store_ids": store_ids,
-        "n_features": dataset["n_features"],
-        "results": [
-            {"arch": r["arch"], "best_val_mape": r["best_val_mape"],
-             "history": r["history"]}
-            for r in all_results
-        ],
+        "n_stores": len(stats),
+        "seq_len": SEQ_LEN,
+        "train_end": str(train_end.date()),
+        "val_end": str(val_end.date()),
+        "test_end": str(df["Date"].max().date()),
+        "baseline_test_mape": baseline_scores(data["df"]),
+        "best_arch": min(results.values(), key=lambda r: r["best_val_mape"])["arch"],
+        "results": list(results.values()),
     }
-    with open(MODELS_DIR / "training_summary.json", "w") as f:
-        json.dump(summary, f, indent=2)
+    path.write_text(json.dumps(summary, indent=2))
 
-    print("\n\n📊 Final Results:")
-    print("-" * 40)
-    for r in all_results:
-        print(f"  {r['arch']:6s} → MAPE = {r['best_val_mape']:.2f}%")
-    print(f"\nModels saved to: {MODELS_DIR}")
+    print(f"\nBaseline test MAPE: {summary['baseline_test_mape']}")
+    for r in results.values():
+        print(f"  {r['arch']:5s} val={r['best_val_mape']:.2f}%  test next-day={r['test_mape_next_day']:.2f}%  "
+              f"7-day={r['test_mape_7_day']:.2f}%  42-day={r['test_mape_42_day']:.2f}%")
+    print(f"Best by validation: {summary['best_arch']}")
 
 
 if __name__ == "__main__":

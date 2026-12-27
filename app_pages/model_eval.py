@@ -23,7 +23,7 @@ def models_available() -> list[str]:
 
 
 st.title("Model evaluation")
-st.caption("Compare RNN, LSTM, and GRU architectures on validation MAPE.")
+st.caption("Compare RNN, LSTM, and GRU against a no-ML baseline.")
 
 summary = load_training_summary()
 trained = models_available()
@@ -42,8 +42,8 @@ results = summary.get("results", [])
 with st.expander(":material/settings: Training configuration", expanded=False):
     col1, col2, col3 = st.columns(3)
     with col1:
-        st.metric("Stores trained", config.get("num_stores", "?"))
-        st.metric("Sequence length", config.get("seq_len", 30))
+        st.metric("Stores trained", summary.get("n_stores", "?"))
+        st.metric("Sequence length", summary.get("seq_len", 30))
     with col2:
         st.metric("Epochs", config.get("epochs", "?"))
         st.metric("Batch size", config.get("batch_size", "?"))
@@ -52,25 +52,21 @@ with st.expander(":material/settings: Training configuration", expanded=False):
         st.metric("Learning rate", config.get("lr", "?"))
 
 # ── Architecture comparison ────────────────────────────────────────────────
-st.subheader("Architecture MAPE comparison")
+st.subheader("Test-window MAPE (lower is better)")
 
 arch_results = {r["arch"]: r for r in results}
+baseline = min(summary["baseline_test_mape"].values())
 
-with st.container(horizontal=True):
-    for arch in ["RNN", "LSTM", "GRU"]:
-        if arch in arch_results:
-            mape = arch_results[arch]["best_val_mape"]
-            is_best = mape == min(r["best_val_mape"] for r in results)
-            delta = None
-            if is_best:
-                delta = "Best"
-            st.metric(
-                f"{arch} MAPE",
-                f"{mape:.2f}%",
-                delta="Best ✓" if is_best else None,
-                delta_color="normal" if is_best else "off",
-                border=True,
-            )
+table = pd.DataFrame(
+    [{"Model": r["arch"], "Validation": r["best_val_mape"], "Next day": r["test_mape_next_day"],
+      "1 week ahead": r["test_mape_7_day"], "6 weeks ahead": r["test_mape_42_day"]} for r in results]
+)
+st.dataframe(table.round(2), hide_index=True)
+st.caption(
+    f"Baseline (median sales by store, weekday and promo): {baseline:.2f}%. "
+    f"Test window: after {summary['val_end']}, up to {summary['test_end']}. "
+    f"Best model by validation: {summary['best_arch']}."
+)
 
 # ── Training curves ────────────────────────────────────────────────────────
 st.subheader("Training curves — validation MAPE per epoch")
@@ -132,20 +128,15 @@ if selected_arch and selected_arch in arch_results:
 
 # ── Key findings ──────────────────────────────────────────────────────────
 st.subheader("Key findings")
+best_result = arch_results[summary["best_arch"]]
+close = [r["arch"] for r in results if r["arch"] != summary["best_arch"]
+         and r["best_val_mape"] - best_result["best_val_mape"] < 0.1]
+tie_note = f" (effectively tied with {', '.join(close)})" if close else ""
 with st.container(border=True):
-    st.markdown("""
-**Architecture comparison:**
-- **GRU** achieves the best validation MAPE (~10.2%), outperforming both LSTM and vanilla RNN
-- GRU's gating mechanism effectively captures promotional demand spikes without overfitting
-- LSTM performs comparably but is slower to train due to 4 gates vs GRU's 3
-
-**Feature engineering impact:**
-- Rolling lag features (7, 14, 30 days) provide strong seasonal signal
-- Cyclical encoding of month/day-of-week prevents ordinal bias
-- Competition distance and Promo interaction features improve multi-store generalization
-
-**Data insights:**
-- Promotional days increase average sales by ~15–25%
-- End-of-month and pre-holiday periods show consistent demand spikes
-- Store type `b` (fashion stores) shows highest sales variance
+    st.markdown(f"""
+- **{summary['best_arch']}** had the lowest validation MAPE{tie_note}. On the test window it scores
+  {best_result['test_mape_next_day']:.1f}% one day ahead against {baseline:.1f}% for the baseline.
+- Error grows with the horizon: {best_result['test_mape_7_day']:.1f}% one week ahead,
+  {best_result['test_mape_42_day']:.1f}% six weeks ahead.
+- The models are told the target day's promo, holidays and weekday, which a retailer plans in advance.
 """)

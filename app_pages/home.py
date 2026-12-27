@@ -10,6 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from data_pipeline import load_raw_data, merge_and_clean, MODELS_DIR
+from inference import load_training_summary
 
 
 @st.cache_data(ttl="1h", show_spinner="Loading Rossmann dataset …")
@@ -48,6 +49,11 @@ def models_trained() -> list[str]:
 
 stats = get_summary_stats()
 trained = models_trained()
+summary = load_training_summary()
+best_text = "not trained yet"
+if summary:
+    best = next(r for r in summary["results"] if r["arch"] == summary["best_arch"])
+    best_text = f"{best['test_mape_next_day']:.1f}% next-day test MAPE with {best['arch']}"
 
 st.title("Rossmann demand forecasting")
 st.caption(
@@ -89,9 +95,9 @@ st.subheader("Model training status")
 if trained:
     cols = st.columns(3)
     arch_info = {
-        "RNN": ("Vanilla RNN", "Baseline recurrent model", "gru_best.pt"),
-        "LSTM": ("LSTM", "Long Short-Term Memory with layer norm", None),
-        "GRU": ("GRU", "Gated Recurrent Unit — best MAPE ~10.2%", None),
+        "RNN": ("Vanilla RNN", "Simplest recurrent cell"),
+        "LSTM": ("LSTM", "Long Short-Term Memory"),
+        "GRU": ("GRU", "Gated Recurrent Unit"),
     }
     for i, arch in enumerate(["RNN", "LSTM", "GRU"]):
         with cols[i]:
@@ -135,13 +141,13 @@ with col1:
 with col2:
     with st.container(border=True):
         st.markdown("**Project tech stack**")
-        st.markdown("""
+        st.markdown(f"""
 | Component | Technology |
 |-----------|-----------|
 | Data processing | Python · Pandas · SQL |
-| Feature engineering | Rolling lags · Cyclical encoding |
-| Models | RNN · LSTM · **GRU** (best) |
+| Feature engineering | 30-day history · planned promo and holidays |
+| Models | RNN · LSTM · GRU |
 | Framework | PyTorch + MPS acceleration |
 | Dashboard | Streamlit |
-| Metric | MAPE (≈10.2% with GRU) |
+| Accuracy | {best_text} |
 """)

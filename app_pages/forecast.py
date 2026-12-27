@@ -1,215 +1,131 @@
 """
 Store-level forecast page.
-Generates 7-day ahead predictions for a selected store using the best trained model.
+Forecasts the days after the data ends, using the planned promo and holiday
+schedule from Kaggle's test.csv.
 """
 
 import sys
 from pathlib import Path
 import streamlit as st
 import pandas as pd
-import numpy as np
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from data_pipeline import (
-    get_processed_df,
-    load_scalers,
-    MODELS_DIR,
-    FEATURE_COLS,
-    SEQ_LEN,
-)
+from data_pipeline import get_processed_df, load_stats, MODELS_DIR
 from inference import (
+    forecast,
+    future_schedule,
     load_trained_model,
-    predict_store_next_n,
     load_training_summary,
-    get_store_scalers,
 )
 
 
-@st.cache_data(ttl="1h", show_spinner="Processing features …")
+@st.cache_data(ttl="1h", show_spinner="Loading data …")
 def get_df():
     return get_processed_df()
 
 
 @st.cache_resource(show_spinner="Loading model …")
-def get_model(arch: str, n_features: int):
-    return load_trained_model(arch, n_features)
-
-
-def check_models_available() -> list[str]:
-    available = []
-    for arch in ["GRU", "LSTM", "RNN"]:
-        if (MODELS_DIR / f"{arch.lower()}_best.pt").exists():
-            available.append(arch)
-    return available
+def get_model(arch: str, checkpoint_time: float):
+    return load_trained_model(arch)
 
 
 st.title("Store-level demand forecast")
-st.caption("Select a store and model to generate 7-day ahead inventory forecasts.")
+st.caption("Select a store and model to forecast daily sales from 1 August 2015.")
 
-available = check_models_available()
+summary = load_training_summary()
+available = [a for a in ["GRU", "LSTM", "RNN"] if (MODELS_DIR / f"{a.lower()}_best.pt").exists()]
 
-if not available:
+if not summary or not available:
     st.warning(
         "No trained models found. Please go to **Train models** first.",
         icon=":material/warning:",
     )
     st.stop()
 
+best = summary["best_arch"]
+available.sort(key=lambda a: a != best)
+results = {r["arch"]: r for r in summary["results"]}
+
 # ── Sidebar controls ────────────────────────────────────────────────────────
 with st.sidebar:
     st.header(":material/tune: Forecast settings")
-
     arch = st.selectbox(
         "Model architecture",
         options=available,
-        help="GRU achieved the best MAPE (~10.2%)",
+        help=f"{best} had the lowest validation MAPE",
     )
-    store_id = st.number_input(
-        "Store ID (1–1115)",
-        min_value=1,
-        max_value=1115,
-        value=1,
-        step=1,
-    )
-    forecast_horizon = st.slider(
-        "Forecast horizon (days)",
-        min_value=1,
-        max_value=28,
-        value=7,
-    )
-    show_history = st.slider(
-        "Historical days to display",
-        min_value=14,
-        max_value=180,
-        value=60,
-    )
+    store_id = st.number_input("Store ID (1–1115)", min_value=1, max_value=1115, value=1, step=1)
+    horizon = st.slider("Forecast horizon (days)", min_value=1, max_value=42, value=7)
+    show_history = st.slider("Historical days to display", min_value=14, max_value=180, value=60)
 
 df = get_df()
+stats = load_stats()
 
-if store_id not in df["Store"].values:
+if store_id not in stats:
     st.error(f"Store {store_id} not found in processed data.")
     st.stop()
 
-# Load scalers
-try:
-    all_scalers = load_scalers()
-except FileNotFoundError:
-    all_scalers = {}
-
-scaler_X, scaler_y = get_store_scalers(df, store_id, all_scalers)
-if store_id not in all_scalers:
-    st.info(
-        f"Store {store_id} features calibrated directly from its own historical sales distribution.",
-        icon=":material/analytics:",
-    )
-
-# Load model
-summary = load_training_summary()
-n_features = summary["n_features"] if summary else len([c for c in FEATURE_COLS if c in df.columns])
-
-try:
-    model = get_model(arch, n_features)
-except FileNotFoundError as e:
-    st.error(str(e))
-    st.stop()
-
-# ── Historical actuals ──────────────────────────────────────────────────────
-store_df = df[df["Store"] == store_id].sort_values("Date").reset_index(drop=True)
-hist = store_df.tail(show_history)[["Date", "Sales", "Promo"]].copy()
-hist["Type"] = "Actual"
+model = get_model(arch, (MODELS_DIR / f"{arch.lower()}_best.pt").stat().st_mtime)
+store_df = df[df["Store"] == store_id].sort_values("Date")
+start = df["Date"].max() + pd.Timedelta(days=1)
 
 # ── Forecast ────────────────────────────────────────────────────────────────
-with st.spinner(f"Generating {forecast_horizon}-day forecast with {arch} …"):
-    preds = predict_store_next_n(
-        model, df, store_id, scaler_X, scaler_y, n_steps=forecast_horizon
+schedule, source = future_schedule(store_id, start, horizon)
+if source == "chain":
+    st.info(
+        f"Store {store_id} has no published schedule. Using the chain-wide promo calendar, "
+        "closed Sundays and no holidays.",
+        icon=":material/info:",
     )
 
-last_date = store_df["Date"].max()
-future_dates = pd.date_range(last_date + pd.Timedelta(days=1), periods=forecast_horizon, freq="D")
-forecast_df = pd.DataFrame({"Date": future_dates, "Sales": preds, "Type": "Forecast"})
+open_days = schedule[schedule["Open"] == 1]
+with st.spinner(f"Generating {horizon}-day forecast with {arch} …"):
+    if len(open_days):
+        predicted = forecast(model, store_df, open_days, stats).set_index("Date")["Forecast"]
+    else:
+        predicted = pd.Series(dtype=float)
 
-# Combined for chart
-combined = pd.concat([
-    hist.rename(columns={"Sales": "Sales"}),
-    forecast_df,
-], ignore_index=True)
+forecast_df = schedule[["Date", "Open", "Promo"]].copy()
+forecast_df["Sales"] = forecast_df["Date"].map(predicted).fillna(0.0)
+open_sales = forecast_df.loc[forecast_df["Open"] == 1, "Sales"]
+hist = store_df.tail(show_history)[["Date", "Sales", "Promo"]]
 
 # ── Layout ───────────────────────────────────────────────────────────────────
-st.subheader(f"Store {store_id} — historical sales & {forecast_horizon}-day forecast")
+st.subheader(f"Store {store_id} — historical sales & {horizon}-day forecast")
 
-# KPI row
 with st.container(horizontal=True):
-    st.metric(
-        "Avg actual sales (shown period)",
-        f"€{hist['Sales'].mean():,.0f}",
-        border=True,
-    )
-    st.metric(
-        f"Avg {forecast_horizon}-day forecast",
-        f"€{preds.mean():,.0f}",
-        border=True,
-    )
-    st.metric(
-        "Forecast max",
-        f"€{preds.max():,.0f}",
-        border=True,
-    )
-    promo_days_hist = hist["Promo"].sum() if "Promo" in hist.columns else 0
-    st.metric(
-        "Promo days in history",
-        int(promo_days_hist),
-        border=True,
-    )
+    st.metric("Avg actual sales (shown period)", f"€{hist['Sales'].mean():,.0f}", border=True)
+    st.metric("Avg open-day forecast", f"€{open_sales.mean() if len(open_sales) else 0:,.0f}", border=True)
+    st.metric("Forecast total", f"€{open_sales.sum():,.0f}", border=True)
+    st.metric("Promo days ahead", int(forecast_df.loc[forecast_df["Open"] == 1, "Promo"].sum()), border=True)
 
-# Main chart
-st.subheader("Sales chart")
-col1, col2 = st.columns([3, 1])
+col1, col2 = st.columns([3, 2])
 with col1:
-    # Plot actuals and forecast separately so colors differ
-    chart_data = hist[["Date", "Sales"]].copy()
-    chart_data = chart_data.rename(columns={"Sales": "Actual sales"})
-    forecast_chart = forecast_df[["Date", "Sales"]].copy().rename(columns={"Sales": f"{arch} forecast"})
-
-    # Merge on Date for chart
-    full_chart = pd.merge(
-        chart_data.set_index("Date"),
-        forecast_chart.set_index("Date"),
-        left_index=True,
-        right_index=True,
+    chart = pd.merge(
+        hist[["Date", "Sales"]].rename(columns={"Sales": "Actual sales"}),
+        forecast_df.loc[forecast_df["Open"] == 1, ["Date", "Sales"]].rename(
+            columns={"Sales": f"{arch} forecast"}),
+        on="Date",
         how="outer",
-    ).reset_index().rename(columns={"index": "Date"})
-
-    st.line_chart(full_chart, x="Date", y=["Actual sales", f"{arch} forecast"])
+    )
+    st.line_chart(chart, x="Date", y=["Actual sales", f"{arch} forecast"])
 
 with col2:
     with st.container(border=True):
-        st.markdown(f"**{forecast_horizon}-day forecast**")
-        forecast_display = forecast_df[["Date", "Sales"]].copy()
-        forecast_display["Date"] = forecast_display["Date"].dt.strftime("%Y-%m-%d")
-        forecast_display["Sales"] = forecast_display["Sales"].apply(lambda x: f"€{x:,.0f}")
-        st.dataframe(forecast_display, hide_index=True)
-
-# ── Weekly breakdown ─────────────────────────────────────────────────────────
-if forecast_horizon >= 7:
-    st.subheader("Forecast by day of week pattern")
-    hist_dow = (
-        store_df.groupby(store_df["Date"].dt.dayofweek)["Sales"]
-        .mean()
-        .reset_index()
-        .rename(columns={"Date": "DoW", "Sales": "Avg historical"})
-    )
-    dow_map = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
-    hist_dow["Day"] = hist_dow["DoW"].map(dow_map)
-    st.bar_chart(hist_dow, x="Day", y="Avg historical", color="#60A5FA")
+        st.markdown(f"**{horizon}-day forecast**")
+        table = pd.DataFrame({
+            "Date": forecast_df["Date"].dt.strftime("%a %d %b"),
+            "Sales": [f"€{s:,.0f}" if o else "Closed"
+                      for s, o in zip(forecast_df["Sales"], forecast_df["Open"])],
+            "Promo": forecast_df["Promo"].map({1: "Yes", 0: "No"}),
+        })
+        st.dataframe(table, hide_index=True)
 
 # ── Model info ────────────────────────────────────────────────────────────────
-if summary:
-    arch_results = next(
-        (r for r in summary.get("results", []) if r["arch"] == arch), None
+if arch in results:
+    r = results[arch]
+    st.caption(
+        f":material/analytics: {arch} on the {summary['val_end']} → {summary['test_end']} test window: "
+        f"{r['test_mape_next_day']:.1f}% MAPE one day ahead, {r['test_mape_7_day']:.1f}% one week ahead, "
+        f"{r['test_mape_42_day']:.1f}% six weeks ahead."
     )
-    if arch_results:
-        st.caption(
-            f":material/analytics: {arch} validation MAPE: {arch_results['best_val_mape']:.2f}% "
-            f"(trained across all {summary['config'].get('num_stores', 1115):,} stores)"
-        )

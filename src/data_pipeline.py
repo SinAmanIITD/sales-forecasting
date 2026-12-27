@@ -1,249 +1,218 @@
 """
 Data pipeline for Rossmann Store Sales demand forecasting.
-Handles loading, cleaning, feature engineering, and sequence preparation.
+
+Each sample predicts one open day of one store from two inputs:
+  - history: the previous SEQ_LEN open days (what sold, and under what calendar)
+  - known:   facts about the target day that a retailer knows in advance
+             (promo, holidays, weekday, month, store attributes)
+
+The network learns a correction to a simple baseline: the store's median sales
+for that weekday and promo status during the training period.
 """
 
 from __future__ import annotations
 
-import os
+# ==============================================================================
+# 1. IMPORTS, PATHS & CONSTANTS
+# ==============================================================================
 import pickle
 from pathlib import Path
-from datetime import timedelta
 
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import MinMaxScaler
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "rossmann-store-sales"
+MODELS_DIR = ROOT / "models"
+STATS_PATH = MODELS_DIR / "store_stats.pkl"
+
+# Split is by DATE, never random: a random split would let the model train on
+# days that come after the ones it is tested on.
+SEQ_LEN = 30     # open days of history fed to the recurrent network
+VAL_DAYS = 42    # calendar days used to pick the best epoch and model
+TEST_DAYS = 42   # most recent calendar days, used only for the final score
+
+# What the network sees for each of the 30 past days. "y" is normalised log
+# sales; "resid" is how far that day was above or below the store's usual level.
+HISTORY_COLS = ["y", "resid", "Promo", "SchoolHoliday", "StateHoliday", "dow_sin", "dow_cos"]
+# What the network is told about the day it is predicting. A retailer plans
+# these in advance, so using them is not leakage. Customers is deliberately
+# excluded: nobody knows tomorrow's footfall.
+KNOWN_COLS = (
+    ["Promo", "SchoolHoliday", "StateHoliday", "expected", "gap",
+     "month_sin", "month_cos", "dom_sin", "dom_cos", "log_competition"]
+    + [f"dow_{d}" for d in range(1, 8)]
+    + [f"type_{t}" for t in "abcd"]
+    + [f"assortment_{a}" for a in "abc"]
+)
 
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "rossmann-store-sales"
-MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
-SEQ_LEN = 30  # look-back window (days)
-FORECAST_HORIZON = 7  # days ahead to predict
-
-
-# ---------------------------------------------------------------------------
-# 1. Load & merge raw data
-# ---------------------------------------------------------------------------
-
+# ==============================================================================
+# 2. LOADING & CLEANING
+# ==============================================================================
 def load_raw_data() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load train.csv and store.csv from disk."""
+    """Reads train.csv (1M+ daily records) and store.csv (1,115 stores)."""
     train = pd.read_csv(DATA_DIR / "train.csv", low_memory=False, parse_dates=["Date"])
     store = pd.read_csv(DATA_DIR / "store.csv")
     return train, store
 
 
 def merge_and_clean(train: pd.DataFrame, store: pd.DataFrame) -> pd.DataFrame:
-    """Merge store metadata, clean, and filter for open stores with positive sales."""
+    """Joins store metadata and keeps open days with positive sales."""
     df = train.merge(store, on="Store", how="left")
-
-    # Keep only open stores with sales > 0
+    # A closed store sells 0 by rule, not because of demand. MAPE is also
+    # undefined when actual sales are 0.
     df = df[(df["Open"] == 1) & (df["Sales"] > 0)].copy()
 
-    # Parse StateHoliday: '0' → 0, else 1
-    df["StateHoliday"] = df["StateHoliday"].apply(lambda x: 0 if str(x) == "0" else 1)
-
-    # Fill missing competition distance with large value (no competitor)
+    # '0' means no holiday; 'a', 'b', 'c' are the three holiday kinds
+    df["StateHoliday"] = (df["StateHoliday"].astype(str) != "0").astype(int)
     df["CompetitionDistance"] = df["CompetitionDistance"].fillna(df["CompetitionDistance"].median())
-
-    # Fill Promo2 related nulls
-    for col in ["Promo2SinceWeek", "Promo2SinceYear"]:
+    for col in ["Promo2SinceWeek", "Promo2SinceYear",
+                "CompetitionOpenSinceMonth", "CompetitionOpenSinceYear"]:
         df[col] = df[col].fillna(0)
-
-    # Fill competition open dates and promo interval
-    df["CompetitionOpenSinceMonth"] = df["CompetitionOpenSinceMonth"].fillna(0)
-    df["CompetitionOpenSinceYear"] = df["CompetitionOpenSinceYear"].fillna(0)
     df["PromoInterval"] = df["PromoInterval"].fillna("None")
 
-    df = df.sort_values(["Store", "Date"]).reset_index(drop=True)
-    return df
+    return df.sort_values(["Store", "Date"]).reset_index(drop=True)
 
-
-# ---------------------------------------------------------------------------
-# 2. Feature engineering
-# ---------------------------------------------------------------------------
-
-def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add time-based, lag, and rolling features."""
-    df = df.copy()
-
-    # --- Date features ---
-    df["Year"] = df["Date"].dt.year
-    df["Month"] = df["Date"].dt.month
-    df["Week"] = df["Date"].dt.isocalendar().week.astype(int)
-    df["DayOfYear"] = df["Date"].dt.dayofyear
-
-    # Cyclical encoding for seasonality
-    df["Month_sin"] = np.sin(2 * np.pi * df["Month"] / 12)
-    df["Month_cos"] = np.cos(2 * np.pi * df["Month"] / 12)
-    df["DayOfWeek_sin"] = np.sin(2 * np.pi * df["DayOfWeek"] / 7)
-    df["DayOfWeek_cos"] = np.cos(2 * np.pi * df["DayOfWeek"] / 7)
-
-    # --- Store-level lag features (within each store) ---
-    df = df.sort_values(["Store", "Date"])
-    for lag in [1, 7, 14, 28]:
-        df[f"Sales_lag_{lag}"] = df.groupby("Store")["Sales"].shift(lag)
-
-    # --- Rolling window features ---
-    for window in [7, 14, 30]:
-        df[f"Sales_roll_mean_{window}"] = (
-            df.groupby("Store")["Sales"]
-            .transform(lambda x: x.shift(1).rolling(window, min_periods=1).mean())
-        )
-        df[f"Sales_roll_std_{window}"] = (
-            df.groupby("Store")["Sales"]
-            .transform(lambda x: x.shift(1).rolling(window, min_periods=1).std().fillna(0))
-        )
-
-    # --- Promo interaction ---
-    df["Promo_x_Customers"] = df["Promo"] * df["Customers"]
-
-    # --- Store type dummies ---
-    df = pd.get_dummies(df, columns=["StoreType", "Assortment"], drop_first=True, dtype=float)
-
-    # Drop rows with NaN from lag/rolling creation only (preserves all stores)
-    lag_cols = [c for c in df.columns if "Sales_lag_" in c or "Sales_roll_" in c]
-    df = df.dropna(subset=lag_cols).reset_index(drop=True)
-
-    return df
-
-
-# ---------------------------------------------------------------------------
-# 3. Sequence builder for RNN/LSTM/GRU
-# ---------------------------------------------------------------------------
-
-FEATURE_COLS = [
-    "Month_sin", "Month_cos", "DayOfWeek_sin", "DayOfWeek_cos",
-    "Year", "Week", "DayOfYear",
-    "Promo", "StateHoliday", "SchoolHoliday",
-    "Promo2", "CompetitionDistance",
-    "Sales_lag_1", "Sales_lag_7", "Sales_lag_14", "Sales_lag_28",
-    "Sales_roll_mean_7", "Sales_roll_mean_14", "Sales_roll_mean_30",
-    "Sales_roll_std_7", "Sales_roll_std_14", "Sales_roll_std_30",
-    "Promo_x_Customers",
-]
-
-TARGET_COL = "Sales"
-
-
-def build_sequences(
-    store_df: pd.DataFrame,
-    scaler_X: MinMaxScaler | None = None,
-    scaler_y: MinMaxScaler | None = None,
-    fit_scalers: bool = False,
-    seq_len: int = SEQ_LEN,
-) -> tuple[np.ndarray, np.ndarray, MinMaxScaler, MinMaxScaler]:
-    """Build (X, y) sequences for a single store's time series."""
-    # Keep only columns that exist in this frame
-    feat_cols = [c for c in FEATURE_COLS if c in store_df.columns]
-
-    X_raw = store_df[feat_cols].values.astype(np.float32)
-    y_raw = store_df[[TARGET_COL]].values.astype(np.float32)
-
-    if fit_scalers or scaler_X is None:
-        scaler_X = MinMaxScaler()
-        X_scaled = scaler_X.fit_transform(X_raw)
-    else:
-        X_scaled = scaler_X.transform(X_raw)
-
-    if fit_scalers or scaler_y is None:
-        scaler_y = MinMaxScaler()
-        y_scaled = scaler_y.fit_transform(y_raw)
-    else:
-        y_scaled = scaler_y.transform(y_raw)
-
-    X_seqs, y_seqs = [], []
-    for i in range(seq_len, len(X_scaled)):
-        X_seqs.append(X_scaled[i - seq_len : i])
-        y_seqs.append(y_scaled[i, 0])
-
-    return np.array(X_seqs), np.array(y_seqs), scaler_X, scaler_y
-
-
-# ---------------------------------------------------------------------------
-# 4. Train/val split and multi-store data builder
-# ---------------------------------------------------------------------------
 
 def get_processed_df() -> pd.DataFrame:
-    """Full pipeline: load → clean → engineer features."""
-    train, store = load_raw_data()
-    df = merge_and_clean(train, store)
-    df = engineer_features(df)
-    return df
+    return merge_and_clean(*load_raw_data())
 
 
-def build_multi_store_dataset(
-    df: pd.DataFrame,
-    store_ids: list[int],
-    val_ratio: float = 0.15,
-    seq_len: int = SEQ_LEN,
-) -> dict:
-    """Build train/val tensors for a list of stores."""
-    import torch
-
-    all_X_train, all_y_train = [], []
-    all_X_val, all_y_val = [], []
-    scalers: dict[int, dict] = {}
-
-    for sid in store_ids:
-        sdf = df[df["Store"] == sid].sort_values("Date").reset_index(drop=True)
-        if len(sdf) < seq_len + 10:
-            continue
-
-        split = int(len(sdf) * (1 - val_ratio))
-        train_df = sdf.iloc[:split]
-        val_df = sdf.iloc[split - seq_len:]  # overlap by seq_len for continuity
-
-        X_tr, y_tr, sx, sy = build_sequences(train_df, fit_scalers=True, seq_len=seq_len)
-        X_vl, y_vl, _, _ = build_sequences(val_df, scaler_X=sx, scaler_y=sy, seq_len=seq_len)
-
-        scalers[sid] = {"scaler_X": sx, "scaler_y": sy}
-        all_X_train.append(X_tr)
-        all_y_train.append(y_tr)
-        all_X_val.append(X_vl)
-        all_y_val.append(y_vl)
-
-    X_train = torch.tensor(np.concatenate(all_X_train), dtype=torch.float32)
-    y_train = torch.tensor(np.concatenate(all_y_train), dtype=torch.float32)
-    X_val = torch.tensor(np.concatenate(all_X_val), dtype=torch.float32)
-    y_val = torch.tensor(np.concatenate(all_y_val), dtype=torch.float32)
-
-    n_features = X_train.shape[2]
-
-    return {
-        "X_train": X_train,
-        "y_train": y_train,
-        "X_val": X_val,
-        "y_val": y_val,
-        "scalers": scalers,
-        "n_features": n_features,
-    }
+def split_dates(df: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Returns (last training date, last validation date). Later rows are test."""
+    # Timeline:  [ ...... train ...... ][ 42 days val ][ 42 days test ]
+    end = df["Date"].max()
+    val_end = end - pd.Timedelta(days=TEST_DAYS)
+    return val_end - pd.Timedelta(days=VAL_DAYS), val_end
 
 
-def save_scalers(scalers: dict, path: Path | None = None) -> None:
-    path = path or (MODELS_DIR / "scalers.pkl")
+# ==============================================================================
+# 3. PER-STORE STATISTICS (fitted on the training period only)
+# ==============================================================================
+def fit_store_stats(df: pd.DataFrame, fit_end: pd.Timestamp) -> dict:
+    """
+    For each store: mean and std of log sales, and the median normalised log
+    sales for every (weekday, promo) pair.
+    """
+    stats = {}
+    # Stores differ hugely in size, so each is normalised with its own numbers.
+    # Only rows up to fit_end are used, so val and test never influence them.
+    # Log sales: errors become relative (close to percentage errors, like MAPE)
+    # and large sales spikes are compressed.
+    for sid, s in df[df["Date"] <= fit_end].groupby("Store"):
+        log_sales = np.log(s["Sales"].to_numpy(float))
+        mean, std = log_sales.mean(), log_sales.std() or 1.0
+        y = pd.Series((log_sales - mean) / std, index=s.index)
+        # The baseline: "what does this store usually sell on this weekday, with or
+        # without a promo?" The median ignores one-off spikes.
+        table = y.groupby([s["DayOfWeek"], s["Promo"]]).median().to_dict()
+        by_promo = y.groupby(s["Promo"]).median().to_dict()
+        stats[int(sid)] = {
+            "mean": float(mean), "std": float(std),
+            "table": {(int(d), int(p)): float(v) for (d, p), v in table.items()},
+            "by_promo": {int(p): float(v) for p, v in by_promo.items()},
+        }
+    return stats
+
+
+def expected_values(df: pd.DataFrame, stats: dict) -> np.ndarray:
+    """Baseline (in normalised log space) for every row."""
+    # by_promo is the fallback for a weekday/promo pair never seen in training.
+    out = []
+    for sid, dow, promo in zip(df["Store"], df["DayOfWeek"], df["Promo"]):
+        s = stats[int(sid)]
+        value = s["table"].get((dow, promo))
+        out.append(value if value is not None else s["by_promo"].get(promo, 0.0))
+    return np.array(out, dtype=np.float32)
+
+
+def to_sales(y: np.ndarray, stores: np.ndarray, stats: dict) -> np.ndarray:
+    """Converts normalised log sales back to sales, using each row's own store."""
+    # Undo the two steps in reverse order: un-normalise, then exp() to undo log.
+    mean = np.array([stats[int(s)]["mean"] for s in stores])
+    std = np.array([stats[int(s)]["std"] for s in stores])
+    return np.exp(np.asarray(y) * std + mean)
+
+
+def save_stats(stats: dict) -> None:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
-        pickle.dump(scalers, f)
+    with open(STATS_PATH, "wb") as f:
+        pickle.dump(stats, f)
 
 
-def load_scalers(path: Path | None = None) -> dict:
-    path = path or (MODELS_DIR / "scalers.pkl")
-    with open(path, "rb") as f:
+def load_stats() -> dict:
+    with open(STATS_PATH, "rb") as f:
         return pickle.load(f)
 
 
-# ---------------------------------------------------------------------------
-# 5. Inference helper
-# ---------------------------------------------------------------------------
+# ==============================================================================
+# 4. FEATURE MATRICES
+# ==============================================================================
+def known_features(df: pd.DataFrame, expected: np.ndarray, gap_days: np.ndarray) -> np.ndarray:
+    """Features of the target day. None of them depends on that day's sales."""
+    # sin/cos put months (and days of the month) on a circle, so December sits
+    # next to January. Weekday, store type and assortment are one-hot columns.
+    date = df["Date"].dt
+    cols = {
+        "Promo": df["Promo"], "SchoolHoliday": df["SchoolHoliday"],
+        "StateHoliday": df["StateHoliday"], "expected": expected,
+        # days since the previous open day (long after refurbishment closures)
+        "gap": np.log1p(np.clip(gap_days, 0, 200)),
+        "month_sin": np.sin(2 * np.pi * date.month / 12),
+        "month_cos": np.cos(2 * np.pi * date.month / 12),
+        "dom_sin": np.sin(2 * np.pi * date.day / 31),
+        "dom_cos": np.cos(2 * np.pi * date.day / 31),
+        "log_competition": np.log(df["CompetitionDistance"] + 1) / 10,
+    }
+    for d in range(1, 8):
+        cols[f"dow_{d}"] = df["DayOfWeek"] == d
+    for t in "abcd":
+        cols[f"type_{t}"] = df["StoreType"] == t
+    for a in "abc":
+        cols[f"assortment_{a}"] = df["Assortment"] == a
+    return np.column_stack([np.asarray(cols[c], dtype=np.float32) for c in KNOWN_COLS])
 
-def get_store_recent_sequence(
-    df: pd.DataFrame,
-    store_id: int,
-    scaler_X: MinMaxScaler,
-    seq_len: int = SEQ_LEN,
-) -> np.ndarray:
-    """Return the most recent `seq_len` rows for a store, scaled."""
-    feat_cols = [c for c in FEATURE_COLS if c in df.columns]
-    sdf = df[df["Store"] == store_id].sort_values("Date").tail(seq_len)
-    X = sdf[feat_cols].values.astype(np.float32)
-    return scaler_X.transform(X)
+
+def history_features(df: pd.DataFrame, y: np.ndarray, expected: np.ndarray) -> np.ndarray:
+    """Features of a past day, including what actually sold."""
+    cols = {
+        "y": y, "resid": y - expected, "Promo": df["Promo"],
+        "SchoolHoliday": df["SchoolHoliday"], "StateHoliday": df["StateHoliday"],
+        "dow_sin": np.sin(2 * np.pi * df["DayOfWeek"] / 7),
+        "dow_cos": np.cos(2 * np.pi * df["DayOfWeek"] / 7),
+    }
+    return np.column_stack([np.asarray(cols[c], dtype=np.float32) for c in HISTORY_COLS])
+
+
+def build_dataset(df: pd.DataFrame, stats: dict, seq_len: int = SEQ_LEN) -> dict:
+    """
+    Flat feature arrays plus the row indices of train / val / test targets.
+    A row is a target once its store has `seq_len` earlier rows. Windows are
+    cut on the fly during training, so no 3-D tensor is materialised.
+    """
+    # Sorting by store then date makes each store one continuous block of rows,
+    # so "the 30 rows before row i" is that store's recent history.
+    df = df[df["Store"].isin(stats)].sort_values(["Store", "Date"]).reset_index(drop=True)
+    mean = df["Store"].map(lambda s: stats[s]["mean"]).to_numpy()
+    std = df["Store"].map(lambda s: stats[s]["std"]).to_numpy()
+    y = ((np.log(df["Sales"].to_numpy(float)) - mean) / std).astype(np.float32)
+    expected = expected_values(df, stats)
+    gap = df.groupby("Store")["Date"].diff().dt.days.fillna(1).to_numpy()
+
+    # cumcount numbers each store's rows 0, 1, 2, ... A row with position >= 30
+    # has a full window that stays inside its own store.
+    position = df.groupby("Store").cumcount().to_numpy()
+    train_end, val_end = split_dates(df)
+    date = df["Date"]
+    usable = position >= seq_len
+    return {
+        "df": df,
+        "history": history_features(df, y, expected),
+        "known": known_features(df, expected, gap),
+        "y": y,
+        "expected": expected,
+        "train_idx": np.flatnonzero(usable & (date <= train_end)),
+        "val_idx": np.flatnonzero(usable & (date > train_end) & (date <= val_end)),
+        "test_idx": np.flatnonzero(usable & (date > val_end)),
+    }
